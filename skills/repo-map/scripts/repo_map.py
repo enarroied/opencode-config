@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print a compact AST skeleton of Python files in a repository."""
+"""Print a compact AST skeleton, or a directory tree, of Python files in a repository."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ IGNORED_DIRS = frozenset(
         "__pycache__",
         ".pytest_cache",
         ".ruff_cache",
+        ".mypy_cache",
         "node_modules",
         "build",
         "dist",
@@ -24,6 +25,9 @@ IGNORED_DIRS = frozenset(
     }
 )
 FUNC_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+# --- file discovery ---------------------------------------------------------
 
 
 def get_python_files(root: Path) -> list[Path]:
@@ -47,6 +51,17 @@ def _is_ignored(path: Path, root: Path) -> bool:
     return any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in parts)
 
 
+def collect_files(target: Path) -> tuple[list[Path], Path]:
+    """Return the Python files to scan and the base directory to show paths relative to."""
+    root = target.resolve()
+    if root.is_file():
+        return [root], root.parent
+    return get_python_files(root), root
+
+
+# --- shared helpers ---------------------------------------------------------
+
+
 def _is_visible(name: str, include_private: bool) -> bool:
     is_dunder = name.startswith("__") and name.endswith("__")
     return include_private or is_dunder or not name.startswith("_")
@@ -54,6 +69,28 @@ def _is_visible(name: str, include_private: bool) -> bool:
 
 def _annotated(name: str, annotation: ast.expr | None) -> str:
     return f"{name}: {ast.unparse(annotation)}" if annotation else name
+
+
+def _parse(path: Path) -> ast.Module | None:
+    """Parse a file, returning None if it can't be read or isn't valid Python."""
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+
+
+def _truncate(lines: list[str], max_lines: int, scope_hint: str) -> list[str]:
+    """Cut output to max_lines and tell the reader how to see the rest."""
+    if len(lines) <= max_lines:
+        return lines
+    hidden = len(lines) - max_lines
+    return [
+        *lines[:max_lines],
+        f"... (+{hidden} more lines. {scope_hint})",
+    ]
+
+
+# --- skeleton mode ----------------------------------------------------------
 
 
 def format_arguments(args: ast.arguments) -> str:
@@ -120,9 +157,8 @@ def summarize_class(node: ast.ClassDef, include_private: bool) -> list[str]:
 
 def summarize_file(path: Path, base: Path, include_private: bool) -> str | None:
     """Return the skeleton for one file, or None if it has nothing to show."""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeDecodeError):
+    tree = _parse(path)
+    if tree is None:
         return None
 
     doc = ast.get_docstring(tree, clean=True)
@@ -141,33 +177,79 @@ def summarize_file(path: Path, base: Path, include_private: bool) -> str | None:
 
 
 def build_skeleton(target: Path, include_private: bool, max_lines: int) -> str:
-    """Build the full skeleton text for a file or directory."""
-    root = target.resolve()
-    if root.is_file():
-        files, base = [root], root.parent
-    else:
-        files, base = get_python_files(root), root
+    """Build the signature skeleton for a file or directory."""
+    files, base = collect_files(target)
 
     sections = [s for f in files if (s := summarize_file(f, base, include_private))]
     if not sections:
         return "No Python definitions found."
 
     lines = "\n\n".join(sections).splitlines()
-    if len(lines) > max_lines:
-        hidden = len(lines) - max_lines
-        lines = [
-            *lines[:max_lines],
-            f"... (+{hidden} more lines; pass a subdirectory to narrow scope)",
-        ]
+    lines = _truncate(
+        lines,
+        max_lines,
+        "Narrow the scope by rerunning on a subdirectory, "
+        "e.g. src/<package>/adapters, or raise --max-lines.",
+    )
     return "\n".join(lines)
+
+
+# --- tree mode --------------------------------------------------------------
+
+
+def module_summary(path: Path) -> str:
+    """Return the first line of a module docstring, or a marker for unparseable files."""
+    tree = _parse(path)
+    if tree is None:
+        return "(unparseable)"
+    doc = ast.get_docstring(tree, clean=True)
+    return doc.splitlines()[0] if doc else ""
+
+
+def build_tree(target: Path, max_lines: int) -> str:
+    """Build an indented directory tree of Python files with one-line module summaries."""
+    files, base = collect_files(target)
+    if not files:
+        return "No Python files found."
+
+    lines: list[str] = []
+    printed_dirs: set[Path] = set()
+    for f in files:
+        rel = f.relative_to(base)
+        dir_parts = rel.parent.parts
+
+        for depth, part in enumerate(dir_parts):
+            dir_path = Path(*dir_parts[: depth + 1])
+            if dir_path not in printed_dirs:
+                printed_dirs.add(dir_path)
+                lines.append(f"{'  ' * depth}{part}/")
+
+        summary = module_summary(f)
+        comment = f"  # {summary}" if summary else ""
+        lines.append(f"{'  ' * len(dir_parts)}{rel.name}{comment}")
+
+    lines = _truncate(
+        lines,
+        max_lines,
+        "Rerun on a subdirectory, e.g. src/<package>/adapters, or raise --max-lines.",
+    )
+    return "\n".join(lines)
+
+
+# --- CLI --------------------------------------------------------------------
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Print a compact AST skeleton of Python files."
+        description="Print a compact AST skeleton of Python files, or a directory tree."
     )
     parser.add_argument(
         "target", nargs="?", default=".", help="Directory or file to scan (default: .)"
+    )
+    parser.add_argument(
+        "--tree",
+        action="store_true",
+        help="Show the directory layout with one-line module summaries instead of signatures",
     )
     parser.add_argument(
         "--include-private",
@@ -187,7 +269,10 @@ def main() -> None:
         print(f"Path not found: {target.resolve()}")
         return
 
-    print(build_skeleton(target, args.include_private, args.max_lines))
+    if args.tree:
+        print(build_tree(target, args.max_lines))
+    else:
+        print(build_skeleton(target, args.include_private, args.max_lines))
 
 
 if __name__ == "__main__":

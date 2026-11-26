@@ -26,9 +26,9 @@ Symlink this repository to OpenCode's global configuration directory (`~/.config
 ```bash
 REPO=~/path/to/opencode-config
 CONF=~/.config/opencode
-
+ln -s "$REPO/commands" "$CONF/commands"
 ln -s "$REPO/skills" "$CONF/skills"
 ln -s "$REPO/themes" "$CONF/themes"
-ln -s "$REPO/tools" "$CONF/tools"
+ln -s "$REPO/plugins" "$CONF/plugins"
 ln -s "$REPO/agents" "$CONF/agents"
 ```
